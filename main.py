@@ -3,10 +3,9 @@ import ctypes
 import struct
 from ctypes import wintypes
 
-# Load Windows API
+# Windows API setup
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-# Define Windows API functions
 kernel32.OpenFileMappingW.argtypes = [
     wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR
 ]
@@ -21,9 +20,20 @@ kernel32.MapViewOfFile.restype = ctypes.c_void_p
 kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
-# Configuration
 FILE_MAP_READ = 0x0004
 MEMORY_NAME = r"Global\HWiNFO_SENS_SM2"
+
+READING_TYPES = {
+    0: "None",
+    1: "Temperature",
+    2: "Voltage",
+    3: "Fan",
+    4: "Current",
+    5: "Power",
+    6: "Clock",
+    7: "Usage",
+    8: "Other"
+}
 
 
 def read_string(data, offset, length):
@@ -32,7 +42,6 @@ def read_string(data, offset, length):
     return raw.decode("utf-8", errors="replace")
 
 
-# Open shared memory
 handle = kernel32.OpenFileMappingW(
     FILE_MAP_READ, False, MEMORY_NAME
 )
@@ -49,52 +58,67 @@ try:
         raise ctypes.WinError(ctypes.get_last_error())
 
     try:
-        # Read header
+        # Decode header
         header = ctypes.string_at(view, 44)
-        values = struct.unpack("<IIIqIIIIII", header)
+        h = struct.unpack("<IIIqIIIIII", header)
 
-        signature = values[0]
-        version = values[1]
-        sensor_offset = values[4]
-        sensor_size = values[5]
-        sensor_count = values[6]
+        version = h[1]
+        sensor_offset, sensor_size, sensor_count = h[4:7]
+        reading_offset, reading_size, reading_count = h[7:10]
 
-        if signature.to_bytes(4, "little") != b"HWiS":
-            raise RuntimeError("Invalid HWiNFO signature")
+        if version < 2 or reading_size < 460:
+            raise RuntimeError("Unexpected HWiNFO reading format")
 
-        if version < 2 or sensor_size < 392:
-            raise RuntimeError(
-                "This experiment expects HWiNFO format version 2"
-            )
+        # Read sensor group names
+        sensor_names = []
 
-        print("HWiNFO Sensor Groups")
+        for i in range(sensor_count):
+            address = view + sensor_offset + i * sensor_size
+            record = ctypes.string_at(address, sensor_size)
+
+            name = read_string(record, 0x108, 128)
+            sensor_names.append(name)
+
+        # These are the groups we want to investigate first
+        target_groups = {0, 1, 4, 7}
+
+        print("HWiNFO Live Readings")
         print("====================")
 
-        # Read each sensor record
-        for i in range(sensor_count):
+        for i in range(reading_count):
+            address = view + reading_offset + i * reading_size
+            record = ctypes.string_at(address, reading_size)
 
-            record_address = (
-                view + sensor_offset + i * sensor_size
+            reading_type, sensor_index, reading_id = (
+                struct.unpack_from("<III", record, 0)
             )
 
-            record = ctypes.string_at(
-                record_address, sensor_size
+            if reading_type == 0:
+                continue
+
+            if sensor_index not in target_groups:
+                continue
+
+            label = read_string(record, 0x13C, 128)
+            unit = read_string(record, 0x1BC, 16)
+
+            value, minimum, maximum, average = (
+                struct.unpack_from("<dddd", record, 0x11C)
             )
 
-            sensor_id, instance = struct.unpack_from(
-                "<II", record, 0
+            sensor_name = sensor_names[sensor_index]
+            type_name = READING_TYPES.get(
+                reading_type, "Unknown"
             )
 
-            original_name = read_string(record, 0x08, 128)
-            user_name = read_string(record, 0x88, 128)
-            utf8_name = read_string(record, 0x108, 128)
-
-            print(f"\nSensor {i}")
-            print("  ID:", sensor_id)
-            print("  Instance:", instance)
-            print("  Original name:", original_name)
-            print("  User name:", user_name)
-            print("  UTF-8 name:", utf8_name)
+            print(f"\n[{sensor_name}]")
+            print(f"  Label: {label}")
+            print(f"  Type: {type_name}")
+            print(f"  Current: {value} {unit}")
+            print(f"  Min: {minimum} {unit}")
+            print(f"  Max: {maximum} {unit}")
+            print(f"  Average: {average} {unit}")
+            print(f"  Reading ID: {reading_id}")
 
     finally:
         kernel32.UnmapViewOfFile(view)
